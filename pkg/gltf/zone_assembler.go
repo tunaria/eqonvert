@@ -351,6 +351,7 @@ var iceSurfaceDictIDs = map[uint32]bool{
 //	eqoaSky   : known sky surface   -- scrolling backdrop
 //	eqoaMagic : known spell/effect glow (often on building geometry)
 //	eqoaIce   : known ice surface   -- solid, occluding, walk-on (non-animated)
+//	eqoaEmissive [r,g,b] (0..1) : light the client adds to the ambient on this material
 func surfaceExtras(m *eqoa.Material) json.RawMessage {
 	ex := map[string]interface{}{}
 	// Is this material animated? (any layer scrolls)
@@ -388,6 +389,9 @@ func surfaceExtras(m *eqoa.Material) json.RawMessage {
 			ex["eqoaIce"] = true
 			break
 		}
+	}
+	if e := m.Emissive; e[0] != 0 || e[1] != 0 || e[2] != 0 {
+		ex["eqoaEmissive"] = []float64{float64(e[0]) / 255, float64(e[1]) / 255, float64(e[2]) / 255}
 	}
 	if len(ex) == 0 {
 		return nil

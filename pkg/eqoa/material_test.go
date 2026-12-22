@@ -113,3 +113,23 @@ func TestParseMaterialTruncated(t *testing.T) {
 		}
 	}
 }
+
+// The version 3 emissive color sits between the flags and the first layer; the layer's
+// flags, LOD bias float and the version 0 bias of 0.8 come from the client's reader.
+func TestParseMaterialEmissiveAndLayerFields(t *testing.T) {
+	body := buildMaterial(3, [][4]byte{{255, 255, 255, 255}}, []uint32{0xd88fea71})
+	copy(body[8:], []byte{10, 20, 30, 40})
+	binary.LittleEndian.PutUint32(body[12:], 3)             // layer flags
+	binary.LittleEndian.PutUint32(body[12+56:], 0xbf800000) // -1.0
+	m, _ := ParseMaterialBody(body, 3, binary.LittleEndian)
+	if m.Emissive != [4]uint8{10, 20, 30, 40} {
+		t.Errorf("emissive = %v", m.Emissive)
+	}
+	if l := m.Layers[0]; l.FillType != 1 || l.UVSet != 1 || l.LODBias != -1 {
+		t.Errorf("layer = %+v", l)
+	}
+	m, _ = ParseMaterialBody(buildMaterial(0, [][4]byte{{255, 255, 255, 255}}, []uint32{0xd88fea71}), 0, binary.LittleEndian)
+	if m.Layers[0].LODBias != 0.8 || m.Emissive != [4]uint8{} {
+		t.Errorf("version 0: %+v", m)
+	}
+}

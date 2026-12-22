@@ -104,3 +104,13 @@ func TestSurfaceExtras(t *testing.T) {
 		})
 	}
 }
+
+func TestSurfaceExtrasEmissive(t *testing.T) {
+	got := string(surfaceExtras(&eqoa.Material{Emissive: [4]uint8{255, 0, 51, 9}}))
+	if got != `{"eqoaEmissive":[1,0,0.2]}` {
+		t.Errorf("extras = %s", got)
+	}
+	if ex := surfaceExtras(&eqoa.Material{Emissive: [4]uint8{0, 0, 0, 255}}); ex != nil {
+		t.Errorf("black emissive: %s, want none", ex)
+	}
+}

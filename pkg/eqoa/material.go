@@ -10,6 +10,12 @@ type MaterialLayer struct {
 	TexID     uint32
 	WrapMode  int32
 	BlendMode int32
+	// FillType and UVSet are bits 0 and 1 of the layer flags (the client's
+	// SetLayerFillType / SetLayerUVSet).
+	FillType int32
+	UVSet    int32
+	// LODBias is the texture LOD bias; version 0 materials always use 0.8.
+	LODBias float32
 	Color     [4]float32
 	// Scroll is the layer's per-frame UV scroll rate (u, v), read from the last
 	// 8 bytes of the 68-byte layer. A non-zero scroll is the engine's marker for
@@ -21,6 +27,9 @@ type MaterialLayer struct {
 
 type Material struct {
 	DictID uint32
+	// Emissive is the version 3 RGBA the client adds to the ambient light; full white
+	// draws fully bright. Zero for older versions.
+	Emissive [4]uint8
 	Layers []MaterialLayer
 }
 
@@ -60,7 +69,10 @@ func ParseMaterialBody(data []byte, version int16, order binary.ByteOrder) (*Mat
 		offset += 4 // flags
 	}
 	if version > 2 {
-		offset += 4 // emissive RGBA
+		if len(data) >= offset+4 {
+			copy(m.Emissive[:], data[offset:])
+		}
+		offset += 4
 	}
 
 	// Guard against reading a length out of a body that does not match this layout. Zone
@@ -70,6 +82,7 @@ func ParseMaterialBody(data []byte, version int16, order binary.ByteOrder) (*Mat
 	if numLayers < 0 || numLayers > 16 || offset+numLayers*layerStride > len(data) {
 		numLayers = 0
 		offset = 0
+		m.Emissive = [4]uint8{}
 		if version > 1 && len(data) >= 4 {
 			m.DictID = order.Uint32(data[0:4])
 			offset += 4
@@ -98,6 +111,12 @@ func ParseMaterialBody(data []byte, version int16, order binary.ByteOrder) (*Mat
 		layer.TexID = order.Uint32(data[offset+4 : offset+8])
 		layer.WrapMode = int32(order.Uint32(data[offset+8 : offset+12]))
 		layer.BlendMode = int32(order.Uint32(data[offset+12 : offset+16]))
+		layer.FillType = layer.Flags & 1
+		layer.UVSet = layer.Flags >> 1 & 1
+		layer.LODBias = 0.8
+		if version != 0 {
+			layer.LODBias = math.Float32frombits(order.Uint32(data[offset+56:]))
+		}
 		// Zone terrain materials (ver=3) store the Surface DictID in Flags and a
 		// small UV/wrap index in TexID. Character/item materials use Flags for
 		// render flags (always small) and TexID for the actual Surface DictID
