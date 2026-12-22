@@ -678,33 +678,13 @@ func (za *ZoneAssembler) AddParticleEmitter(name string, pos [3]float32, rgb [3]
 // (vertical) axis in radians. scale is a uniform scale factor applied before
 // the world translation.
 func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, rot [3]float32, scale float32, matStart int) {
-	// Full Euler rotation about the EQOA local axes (East=X, Height=Y, North=Z):
-	// rot[0] yaw about Height (vertical), rot[1] pitch about East, rot[2] roll
-	// about North — composed intrinsically R = Ryaw·Rpitch·Rroll. This reduces
-	// EXACTLY to the previous yaw-only 2D rotation when rot[1]==rot[2]==0 (so
-	// props with only a heading are byte-for-byte unchanged); only the minority
-	// of actors that carry a pitch/roll (props following terrain slope) change.
-	cy := float32(math.Cos(float64(rot[0])))
-	sy := float32(math.Sin(float64(rot[0])))
-	cp := float32(math.Cos(float64(rot[1])))
-	sp := float32(math.Sin(float64(rot[1])))
-	cr := float32(math.Cos(float64(rot[2])))
-	sr := float32(math.Sin(float64(rot[2])))
-	// R = Ryaw(Y) · Rpitch(X) · Rroll(Z), row-major 3×3.
-	m00 := cy*cr - sy*sp*sr
-	m01 := -cy*sr - sy*sp*cr
-	m02 := -sy * cp
-	m10 := cp * sr
-	m11 := cp * cr
-	m12 := -sp
-	m20 := sy*cr + cy*sp*sr
-	m21 := -sy*sr + cy*sp*cr
-	m22 := cy * cp
+	// The same rotation as the animated props and the sprite collision.
+	m := EulerRotMatrix(rot)
 	// rotVec rotates a local (East,Height,North) vector by R.
 	rotVec := func(x, y, z float32) (float32, float32, float32) {
-		return m00*x + m01*y + m02*z,
-			m10*x + m11*y + m12*z,
-			m20*x + m21*y + m22*z
+		return m[0]*x + m[1]*y + m[2]*z,
+			m[3]*x + m[4]*y + m[5]*z,
+			m[6]*x + m[7]*y + m[8]*z
 	}
 
 	for _, mesh := range asset.Meshes {
