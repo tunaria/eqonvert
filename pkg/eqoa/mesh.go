@@ -9,10 +9,14 @@ import (
 )
 
 type Vertex struct {
-	Pos     [3]float32
-	UV      [2]float32
-	Normal  [3]float32
-	Color   [4]float32
+	Pos    [3]float32
+	UV     [2]float32
+	Normal [3]float32
+	Color  [4]float32
+	// RGBA is the raw color bytes (the client's value is byte / 255), set only when
+	// HasRGBA: skinned vertices carry no color.
+	RGBA    [4]uint8
+	HasRGBA bool
 	Joints  [4]uint8
 	Weights [4]uint8
 	VGroup  int16
@@ -25,6 +29,7 @@ type FaceGroup struct {
 }
 
 type Mesh struct {
+	DictID     uint32 // 0 below ObjectVersion 2; the 0x1220 color buffers name their prim by it
 	Type       int32
 	PackingPos float32
 	PackingUV  float32
@@ -48,8 +53,8 @@ func ParsePrimBuffer(r io.ReadSeeker, obj *ESFObject, order binary.ByteOrder) (*
 	br := bytes.NewReader(data)
 
 	var pbType, nmats, numFaceGroups, totalVerts, p1, p2, p3 int32
+	var dictID uint32
 	if obj.Header.ObjectVersion > 1 {
-		var dictID uint32
 		binary.Read(br, order, &dictID)
 	}
 
@@ -70,6 +75,7 @@ func ParsePrimBuffer(r io.ReadSeeker, obj *ESFObject, order binary.ByteOrder) (*
 	}
 
 	m := &Mesh{
+		DictID:     dictID,
 		Type:       pbType,
 		PackingPos: float32(1.0 / math.Pow(2, float64(p1))),
 		PackingUV:  float32(1.0 / math.Pow(2, float64(p2))),
@@ -116,6 +122,7 @@ func ParsePrimBuffer(r io.ReadSeeker, obj *ESFObject, order binary.ByteOrder) (*
 
 			vgroup := int16(0)
 			color := [4]float32{1, 1, 1, 1}
+			var rgba [4]uint8
 			joints := [4]uint8{0, 0, 0, 0}
 			weights := [4]uint8{0, 0, 0, 0}
 
@@ -125,6 +132,7 @@ func ParsePrimBuffer(r io.ReadSeeker, obj *ESFObject, order binary.ByteOrder) (*
 				binary.Read(br, order, &weights)
 			} else {
 				// Static mesh: b1-b4 are color (RGBA)
+				rgba = [4]uint8{b1, b2, b3, b4}
 				// PS2 GS vertex colors: 0-128 per channel where 128 = full intensity.
 				clamp1 := func(v float32) float32 {
 					if v > 1.0 {
@@ -148,6 +156,8 @@ func ParsePrimBuffer(r io.ReadSeeker, obj *ESFObject, order binary.ByteOrder) (*
 				UV:      [2]float32{float32(u) * m.PackingUV, float32(v) * m.PackingUV},
 				Normal:  [3]float32{float32(nx) / 127.0, float32(ny) / 127.0, float32(nz) / 127.0},
 				Color:   color,
+				RGBA:    rgba,
+				HasRGBA: pbType != 5,
 				Joints:  joints,
 				Weights: weights,
 				VGroup:  vgroup,
@@ -217,6 +227,7 @@ func parsePrimBufferV0(data []byte, order binary.ByteOrder) (*Mesh, error) {
 				UV:     [2]float32{f[3], f[4]},
 				Normal: [3]float32{f[5], f[6], f[7]},
 				Color:  [4]float32{clamp1(float32(c[0]) / 128.0), clamp1(float32(c[1]) / 128.0), clamp1(float32(c[2]) / 128.0), clamp1(float32(c[3]) / 128.0)},
+				RGBA:   c, HasRGBA: true,
 			})
 		}
 		stripIndices(&fg)

@@ -280,6 +280,7 @@ assembled zone GLBs alongside them.
 Output: PREFIX_zone_N.glb per zone + PREFIX_zones.json manifest.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		gltf.SetZoneLightAsColor0(zoneLightColor0)
 		path := args[0]
 		outDir := outputDir
 		if outDir == "" {
@@ -826,6 +827,17 @@ func (c *zoneConverter) buildZone(zoneIdx int, zoneObj *eqoa.ESFObject) (*zoneMa
 	za.LoadZoneResources(c.r, zoneRes, c.order)
 
 	zb := newZoneBuildState(c, za, zoneIdx, subBlocks, allPTs)
+	zb.lighting = eqoa.ZoneLighting(c.r, zoneObj, c.order)
+	var rooms []*eqoa.ZoneRoom
+	if roomsObj := findDescendant(zoneObj, 0x3230); roomsObj != nil {
+		rooms = eqoa.ParseZoneRooms(c.r, roomsObj, c.order)
+	}
+	zb.indoorRooms = map[int32]bool{}
+	for i, room := range rooms {
+		if room != nil && room.Flag == 0 {
+			zb.indoorRooms[int32(i)] = true
+		}
+	}
 
 	// Pass 1: stage terrain sprites (geometry deferred until after actors).
 	entries := zb.loadTerrainSprites(sprites)
@@ -848,12 +860,10 @@ func (c *zoneConverter) buildZone(zoneIdx int, zoneObj *eqoa.ESFObject) (*zoneMa
 
 	// Rooms and their portals as one empty node's extras, for a room visibility
 	// pass: [{ id, flag, min, max, portals: [{ to, verts }] }]; "to" indexes the list.
-	if roomsObj := findDescendant(zoneObj, 0x3230); roomsObj != nil {
-		if rooms := eqoa.ParseZoneRooms(c.r, roomsObj, c.order); len(rooms) > 0 {
-			if ex, err := json.Marshal(map[string]any{"eqoaRooms": rooms}); err == nil {
-				b := za.Builder()
-				b.AddSceneNode(b.AddNode(gltf.Node{Name: fmt.Sprintf("rooms-%d", zoneIdx), Extras: ex}))
-			}
+	if len(rooms) > 0 {
+		if ex, err := json.Marshal(map[string]any{"eqoaRooms": rooms}); err == nil {
+			b := za.Builder()
+			b.AddSceneNode(b.AddNode(gltf.Node{Name: fmt.Sprintf("rooms-%d", zoneIdx), Extras: ex}))
 		}
 	}
 
@@ -1050,6 +1060,10 @@ type zoneBuildState struct {
 	spriteCollPos  [][3]float32
 	spriteCollTris []uint32
 
+	// Baked static lighting per actor, and the indexes of the flag-0 (indoor) rooms.
+	lighting    map[eqoa.RoomActor]eqoa.BakedLight
+	indoorRooms map[int32]bool
+
 	// CollBuffers seen, and those that failed to decode, by reason.
 	collBlocks  int
 	collSkipped map[string]int
@@ -1173,10 +1187,15 @@ func (zb *zoneBuildState) indexZoneSprites(zoneRes *eqoa.ESFObject) {
 }
 
 // walkActors recurses the ZoneActors tree (0x3290→0x3270→0x6040→0x6000) and
-// places each 0x6000 ZoneActor.
+// places each 0x6000 ZoneActor. A 0x3270 room group (0x3280 room index, 0x6040 actors)
+// also gives each actor its index in the room, which keys its baked lighting.
 func (zb *zoneBuildState) walkActors(o *eqoa.ESFObject) {
-	if uint16(o.Header.ObjectType) == 0x6000 {
-		zb.placeActor(o)
+	switch uint16(o.Header.ObjectType) {
+	case 0x6000:
+		zb.placeActor(o, nil)
+		return
+	case 0x3270:
+		zb.walkRoomActors(o)
 		return
 	}
 	for _, c := range o.Children {
@@ -1184,11 +1203,43 @@ func (zb *zoneBuildState) walkActors(o *eqoa.ESFObject) {
 	}
 }
 
+// walkRoomActors places the actors of one 0x3270 room group.
+func (zb *zoneBuildState) walkRoomActors(o *eqoa.ESFObject) {
+	room, hasRoom := int32(0), false
+	for _, c := range o.Children {
+		if uint16(c.Header.ObjectType) == 0x3280 {
+			if body, err := c.ReadBody(zb.c.r); err == nil && len(body) >= 4 {
+				room, hasRoom = int32(zb.c.order.Uint32(body)), true
+			}
+			break
+		}
+	}
+	actor := int32(0)
+	for _, c := range o.Children {
+		if uint16(c.Header.ObjectType) != 0x6040 {
+			zb.walkActors(c)
+			continue
+		}
+		for _, a := range c.Children {
+			if uint16(a.Header.ObjectType) != 0x6000 {
+				zb.walkActors(a)
+				continue
+			}
+			if hasRoom {
+				zb.placeActor(a, &eqoa.RoomActor{Room: room, Actor: actor})
+			} else {
+				zb.placeActor(a, nil)
+			}
+			actor++
+		}
+	}
+}
+
 // placeActor decodes one 0x6000 ZoneActor and emits its contribution: a point
 // light, a resolved sprite (static baked or animated subtree), a particle
 // emitter, or a spawn placeholder when the referenced geometry is a cross-file
-// reference the local scan can't resolve.
-func (zb *zoneBuildState) placeActor(o *eqoa.ESFObject) {
+// reference the local scan can't resolve. key is the actor's place in its room, or nil.
+func (zb *zoneBuildState) placeActor(o *eqoa.ESFObject, key *eqoa.RoomActor) {
 	c := zb.c
 	body, err := o.ReadBody(c.r)
 	if err != nil || len(body) < 36 {
@@ -1212,6 +1263,11 @@ func (zb *zoneBuildState) placeActor(o *eqoa.ESFObject) {
 	scale := math.Float32frombits(c.order.Uint32(body[28:32]))
 	if scale <= 0 || scale > 100 {
 		scale = 1.0
+	}
+	// The actor's static light (version 2, after the scale).
+	actorLight := gltf.RoomLight
+	if o.Header.ObjectVersion >= 2 {
+		copy(actorLight[:], body[32:36])
 	}
 
 	// Point light: emit a KHR_lights_punctual light at the actor position.
@@ -1266,10 +1322,19 @@ func (zb *zoneBuildState) placeActor(o *eqoa.ESFObject) {
 	// baked into the flat zone mesh. Fall back to baking if the subtree fails.
 	if len(asset.Actions) > 0 {
 		if err := zb.za.AddAnimatedSpriteNode(sprR, asset, sprOrder, c.registry, pos, rot, scale); err != nil {
-			zb.za.AddSpriteAtWorldPos(asset, pos, rot, scale, matStart)
+			zb.za.AddSpriteAtWorldPos(asset, pos, rot, scale, matStart, nil, actorLight)
 		}
 	} else {
-		zb.za.AddSpriteAtWorldPos(asset, pos, rot, scale, matStart)
+		// Actors of an indoor room go in that room's node (room visibility).
+		var baked eqoa.BakedLight
+		if key != nil {
+			baked = zb.lighting[*key]
+			if zb.indoorRooms[key.Room] {
+				zb.za.SetRoom(int(key.Room))
+			}
+		}
+		zb.za.AddSpriteAtWorldPos(asset, pos, rot, scale, matStart, baked, actorLight)
+		zb.za.SetRoom(-1)
 	}
 	// Every placed sprite carries its collision in its own local frame; the
 	// zone-tree walk skips placeable sprite subtrees, so emit a per-instance copy
@@ -1373,7 +1438,7 @@ func (zb *zoneBuildState) placeUnresolved(dictID uint32, pos, rot [3]float32, sc
 		}
 	}
 	if zb.placeholderAsset != nil {
-		zb.za.AddSpriteAtWorldPos(zb.placeholderAsset, pos, rot, scale*c.placeholderScale, zb.placeholderMatStart)
+		zb.za.AddSpriteAtWorldPos(zb.placeholderAsset, pos, rot, scale*c.placeholderScale, zb.placeholderMatStart, nil, gltf.RoomLight)
 		zb.spriteCount++
 		zb.actPlaceholder++
 	}
@@ -1747,6 +1812,7 @@ func collectSpriteCollision(r io.ReadSeeker, sprObj *eqoa.ESFObject, order binar
 
 func init() {
 	convertZoneCmd.Flags().StringVarP(&outputDir, "output", "o", "", "Output directory for assembled zone GLBs (default: current directory)")
+	convertZoneCmd.Flags().BoolVar(&zoneLightColor0, "zone-light-color0", false, zoneLightColor0Usage)
 	convertZoneCmd.Flags().BoolVar(&collisionExport, "collision", true, "export zone collision geometry (0x4200 CollBuffer) as a tagged 'collision' node (on by default; --collision=false to omit)")
 	devCmd.AddCommand(convertZoneCmd)
 }

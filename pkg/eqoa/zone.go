@@ -54,7 +54,7 @@ func ParseZoneActor(data []byte, order binary.ByteOrder) (*ZoneActor, error) {
 // body is consumed exactly:
 //
 //	+0  u32 id     +4  u32 unknown (the same for every room of a zone)
-//	+8  u32 flag   (0 on the small irregular portal rooms, 1 on the rest)
+//	+8  u32 flag   (0 or 1; 0 on the small irregular rooms, the ones room visibility culls)
 //	+12 f32[3] box min   +24 f32[3] box max (world space)
 //	+36 i32 portal count +40 i32 total portal vertex count, then per portal:
 //	    i32 vertex count, i32 destination (index of a room in the same 0x3230
@@ -129,4 +129,89 @@ func ParseZoneRooms(r io.ReadSeeker, rooms *ESFObject, order binary.ByteOrder) [
 		out = append(out, room)
 	}
 	return out
+}
+
+// BakedLight holds one actor's baked colors: prim DictID -> RGBA per vertex, in file order.
+type BakedLight map[uint32][]byte
+
+// RoomActor names an actor by its room's index and its own index in that room.
+type RoomActor struct{ Room, Actor int32 }
+
+// ZoneLighting reads a zone's baked static lighting: 0x32B0 > one 0x3290 per room >
+// 0x32A0 room index + 0x6030 > one 0x6010 per actor > 0x6020 actor index in the room +
+// 0x1220 color buffers. Each 0x1220 is u32 prim DictID, u32 count, count x RGBA; on
+// RATHE zones 5, 9 and 13 all 1,188 buffers have their prim's vertex count.
+func ZoneLighting(r io.ReadSeeker, zone *ESFObject, order binary.ByteOrder) map[RoomActor]BakedLight {
+	out := map[RoomActor]BakedLight{}
+	child := func(o *ESFObject, t uint16) *ESFObject {
+		for _, c := range o.Children {
+			if uint16(c.Header.ObjectType) == t {
+				return c
+			}
+		}
+		return nil
+	}
+	index := func(o *ESFObject) (int32, bool) {
+		if o == nil {
+			return 0, false
+		}
+		b, err := o.ReadBody(r)
+		if err != nil || len(b) < 4 {
+			return 0, false
+		}
+		return int32(order.Uint32(b)), true
+	}
+	top := child(zone, 0x32B0)
+	if top == nil {
+		return out
+	}
+	for _, g := range top.Children {
+		room, ok := index(child(g, 0x32A0))
+		list := child(g, 0x6030)
+		if !ok || list == nil {
+			continue
+		}
+		for _, l := range list.Children {
+			if uint16(l.Header.ObjectType) != 0x6010 {
+				continue
+			}
+			actor, ok := index(child(l, 0x6020))
+			if !ok {
+				continue
+			}
+			light := BakedLight{}
+			for _, c := range l.Children {
+				if uint16(c.Header.ObjectType) != 0x1220 {
+					continue
+				}
+				b, err := c.ReadBody(r)
+				if err != nil || len(b) < 8 {
+					continue
+				}
+				if n := int64(order.Uint32(b[4:])); int64(len(b)) >= 8+n*4 {
+					light[order.Uint32(b)] = b[8 : 8+n*4]
+				}
+			}
+			if len(light) > 0 {
+				out[RoomActor{room, actor}] = light
+			}
+		}
+	}
+	return out
+}
+
+// For returns the baked colors of a mesh, or nil when there are none or their count is
+// not the mesh's vertex count.
+func (b BakedLight) For(m *Mesh) []byte {
+	if m.DictID == 0 {
+		return nil
+	}
+	n := 0
+	for _, fg := range m.FaceGroups {
+		n += len(fg.Vertices)
+	}
+	if c := b[m.DictID]; len(c) == n*4 {
+		return c
+	}
+	return nil
 }

@@ -56,6 +56,10 @@ type ZoneAssembler struct {
 	// texOverrideIdx caches embedded replacement textures (see texoverride.go)
 	// keyed by the source surface DictID they stand in for.
 	texOverrideIdx map[uint32]int
+	// roomGroups is the geometry of actors in an indoor room (see SetRoom): room
+	// index -> material index -> group, written as one node per room.
+	roomGroups  map[int]map[int]*mergedGeom
+	currentRoom int // -1: none
 }
 
 // overrideTexIndex returns a glTF texture index for a substitute image when
@@ -110,6 +114,10 @@ type accVertex struct {
 	// set it false so their self-contained, finely-detailed geometry is never
 	// collapsed by the terrain-tuned weld distance.
 	weld bool
+	// light is the vertex's light color (see zoneLight); own is true when it comes
+	// from the prim's own colors rather than the baked static lighting.
+	light [4]uint8
+	own   bool
 }
 
 // mergedGeom holds accumulated geometry for a single material across all sprites.
@@ -124,7 +132,48 @@ func NewZoneAssembler() *ZoneAssembler {
 		surfaceToIndex:   make(map[uint32]int),
 		surfaceAlphaMode: make(map[uint32]string),
 		matGroups:        make(map[int]*mergedGeom),
+		roomGroups:       make(map[int]map[int]*mergedGeom),
+		currentRoom:      -1,
 	}
+}
+
+// SetRoom sends the props placed next to the node of one indoor room, tagged extras
+// {"eqoaRoom": n}, so a client can hide the rooms it cannot see. -1 is the zone's mesh.
+func (za *ZoneAssembler) SetRoom(room int) { za.currentRoom = room }
+
+// zoneLightAttribute is the vertex attribute that carries the zone light.
+var zoneLightAttribute = "_EQOALIGHT"
+
+// SetZoneLightAsColor0 writes the zone light as COLOR_0, where the browser client reads
+// it. Off by default: the light is a color ADDED to the time-of-day light, mostly black
+// on open ground, and ordinary glTF viewers multiply the texture by COLOR_0, which would
+// draw that ground black.
+func SetZoneLightAsColor0(on bool) {
+	zoneLightAttribute = "_EQOALIGHT"
+	if on {
+		zoneLightAttribute = "COLOR_0"
+	}
+}
+
+// RoomLight is the static light of a zone's own terrain, and of an actor without one.
+var RoomLight = [4]uint8{0, 0, 0, 255}
+
+// zoneLight is the client's light color of a zone vertex: C + static.rgb, and
+// C.a * static.a, its share of the sun. C is the baked 0x1220 color, else the prim's
+// own; a vertex without colors counts as open ground, (0, 0, 0, 255). static is the
+// actor's 0x6000 color.
+func zoneLight(c, static [4]uint8) [4]uint8 {
+	add := func(a, b uint8) uint8 { return uint8(min(255, int(a)+int(b))) }
+	return [4]uint8{add(c[0], static[0]), add(c[1], static[1]), add(c[2], static[2]),
+		uint8(math.Round(float64(int(c[3])*int(static[3])) / 255))}
+}
+
+// ownLight is the vertex's own color for zoneLight.
+func ownLight(v *eqoa.Vertex) [4]uint8 {
+	if v.HasRGBA {
+		return v.RGBA
+	}
+	return RoomLight
 }
 
 // LoadZoneResources processes a ZoneResources (0x3100) object, embedding all
@@ -591,7 +640,9 @@ func (za *ZoneAssembler) AddSpriteMeshes(asset *eqoa.Asset, _ string, sbEast, sb
 					// ARENA carry one pretranslation and no seams; welding there
 					// only snaps detailed prop geometry (clockwork, gears) together
 					// into a crumpled mess. A count > 1 is real tiling.
-					weld: len(za.preTranslations) > 1,
+					weld:  len(za.preTranslations) > 1,
+					light: zoneLight(ownLight(&v), RoomLight),
+					own:   true,
 				})
 			}
 			for _, idx := range fg.Indices {
@@ -676,8 +727,17 @@ func (za *ZoneAssembler) AddParticleEmitter(name string, pos [3]float32, rgb [3]
 // AddSpriteAtWorldPos places a non-terrain sprite at an absolute EQOA world position.
 // pos[0]=East, pos[1]=Height, pos[2]=North. rotY rotates around the EQOA Height
 // (vertical) axis in radians. scale is a uniform scale factor applied before
-// the world translation.
-func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, rot [3]float32, scale float32, matStart int) {
+// the world translation. baked is the actor's baked static lighting (nil: none) and
+// actorLight its 0x6000 color.
+func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, rot [3]float32, scale float32, matStart int, baked eqoa.BakedLight, actorLight [4]uint8) {
+	groups := za.matGroups
+	if za.currentRoom >= 0 {
+		groups = za.roomGroups[za.currentRoom]
+		if groups == nil {
+			groups = map[int]*mergedGeom{}
+			za.roomGroups[za.currentRoom] = groups
+		}
+	}
 	// The same rotation as the animated props and the sprite collision.
 	m := EulerRotMatrix(rot)
 	// rotVec rotates a local (East,Height,North) vector by R.
@@ -688,6 +748,8 @@ func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, 
 	}
 
 	for _, mesh := range asset.Meshes {
+		bake := baked.For(mesh)
+		k := 0
 		for _, fg := range mesh.FaceGroups {
 			if len(fg.Vertices) == 0 {
 				continue
@@ -699,10 +761,10 @@ func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, 
 					matKey = idx
 				}
 			}
-			mg := za.matGroups[matKey]
+			mg := groups[matKey]
 			if mg == nil {
 				mg = &mergedGeom{}
-				za.matGroups[matKey] = mg
+				groups[matKey] = mg
 			}
 			base := uint32(len(mg.vertices))
 			for _, v := range fg.Vertices {
@@ -731,6 +793,11 @@ func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, 
 						}
 					}
 				}
+				light := ownLight(&v)
+				if bake != nil {
+					copy(light[:], bake[k*4:])
+				}
+				k++
 				ne, nh, nn := rotVec(v.Normal[0], v.Normal[1], v.Normal[2])
 				mg.vertices = append(mg.vertices, accVertex{
 					pos:    wp,
@@ -739,7 +806,9 @@ func (za *ZoneAssembler) AddSpriteAtWorldPos(asset *eqoa.Asset, pos [3]float32, 
 					// Placed props are self-contained sprites with no sub-block
 					// seams — welding them (esp. detailed props like clockwork
 					// gears, spaced ~0.3u) collapses their geometry. Never weld.
-					weld: false,
+					weld:  false,
+					light: zoneLight(light, actorLight),
+					own:   bake == nil,
 				})
 			}
 			for _, idx := range fg.Indices {
@@ -891,51 +960,70 @@ func (za *ZoneAssembler) AddPointLight(name string, pos [3]float32, color [3]flo
 // sub-block boundary micro-gaps without merging any interior vertices.
 const weldEps = float32(0.5)
 
-// weldVertices merges vertices whose positions are within weldEps of each
-// other. Only position is compared; the canonical vertex (first encountered
-// in each grid cell) wins for UV and normal. Degenerate triangles produced
-// by merging are removed. Returns the compacted vertex and index slices.
+// weldVertices joins weldable vertices on a weldEps grid: the first one in a cell gives
+// the position, and triangles that collapse are removed. Vertices of one cell with
+// different texture coordinates stay separate vertices at the joined position: keeping
+// only the first one's UV stretched or shifted the texture on 2-4% of the terrain
+// triangles. Two lights at one spot stay apart as well. Non-weldable vertices (placed
+// props) are never joined, so their fine detail survives. Returns the compacted vertex
+// and index slices.
 func weldVertices(verts []accVertex, indices []uint32) ([]accVertex, []uint32) {
-	type key3 struct{ x, y, z int32 }
+	type cellKey struct {
+		x, y, z int32
+		light   [4]uint8
+	}
+	type vertKey struct {
+		spot uint32
+		uv   [2]float32
+	}
+	type spot struct {
+		id  uint32
+		pos [3]float32
+	}
 	scale := float32(1.0) / weldEps
 
 	remap := make([]uint32, len(verts))
-	canonical := make([]int, 0, len(verts))
-	keyToCanon := make(map[key3]uint32, len(verts))
+	newVerts := make([]accVertex, 0, len(verts))
+	spots := make([]uint32, 0, len(verts)) // per new vertex: the joined spot it stands at
+	spotOf := make(map[cellKey]spot, len(verts))
+	seen := make(map[vertKey]uint32, len(verts))
+	next := uint32(0)
 
 	for i, v := range verts {
-		// Non-weldable vertices (placed props) always get a unique slot — never
-		// merged with each other or with terrain — so their fine detail survives.
-		if !v.weld {
-			remap[i] = uint32(len(canonical))
-			canonical = append(canonical, i)
-			continue
-		}
-		k := key3{
-			int32(math.Round(float64(v.pos[0] * scale))),
-			int32(math.Round(float64(v.pos[1] * scale))),
-			int32(math.Round(float64(v.pos[2] * scale))),
-		}
-		if c, ok := keyToCanon[k]; ok {
-			remap[i] = c
+		id := next
+		if v.weld {
+			cell := cellKey{
+				int32(math.Round(float64(v.pos[0] * scale))),
+				int32(math.Round(float64(v.pos[1] * scale))),
+				int32(math.Round(float64(v.pos[2] * scale))),
+				v.light,
+			}
+			s, ok := spotOf[cell]
+			if !ok {
+				s = spot{next, v.pos}
+				spotOf[cell] = s
+				next++
+			}
+			key := vertKey{s.id, v.uv}
+			if c, ok := seen[key]; ok {
+				remap[i] = c
+				continue
+			}
+			seen[key] = uint32(len(newVerts))
+			id, v.pos = s.id, s.pos
 		} else {
-			c = uint32(len(canonical))
-			keyToCanon[k] = c
-			canonical = append(canonical, i)
-			remap[i] = c
+			next++
 		}
+		remap[i] = uint32(len(newVerts))
+		newVerts = append(newVerts, v)
+		spots = append(spots, id)
 	}
 
-	newVerts := make([]accVertex, len(canonical))
-	for newIdx, origIdx := range canonical {
-		newVerts[newIdx] = verts[origIdx]
-	}
-
-	// Remap indices; drop triangles that became degenerate after welding.
+	// Remap indices; drop triangles whose corners share a spot after the join.
 	newIndices := make([]uint32, 0, len(indices))
 	for i := 0; i+2 < len(indices); i += 3 {
 		a, b, c := remap[indices[i]], remap[indices[i+1]], remap[indices[i+2]]
-		if a == b || b == c || a == c {
+		if spots[a] == spots[b] || spots[b] == spots[c] || spots[a] == spots[c] {
 			continue
 		}
 		newIndices = append(newIndices, a, b, c)
@@ -947,20 +1035,33 @@ func weldVertices(verts []accVertex, indices []uint32) ([]accVertex, []uint32) {
 // per unique material, merging all face groups accumulated across all sprites.
 // Must be called once after all AddSpriteMeshes calls and before Builder().WriteGLB.
 func (za *ZoneAssembler) FinalizeZoneMesh(name string) {
-	if len(za.matGroups) == 0 {
+	za.writeGroups(za.matGroups, name, nil)
+	rooms := make([]int, 0, len(za.roomGroups))
+	for room := range za.roomGroups {
+		rooms = append(rooms, room)
+	}
+	sort.Ints(rooms)
+	for _, room := range rooms {
+		za.writeGroups(za.roomGroups[room], fmt.Sprintf("%s-room-%d", name, room), mustJSON(map[string]int{"eqoaRoom": room}))
+	}
+}
+
+// writeGroups emits one node holding a mesh with a primitive per material group.
+func (za *ZoneAssembler) writeGroups(groups map[int]*mergedGeom, name string, extras json.RawMessage) {
+	if len(groups) == 0 {
 		return
 	}
 
 	// Sort material keys for deterministic output.
-	keys := make([]int, 0, len(za.matGroups))
-	for k := range za.matGroups {
+	keys := make([]int, 0, len(groups))
+	for k := range groups {
 		keys = append(keys, k)
 	}
 	sort.Ints(keys)
 
 	gMesh := Mesh{Name: name}
 	for _, matKey := range keys {
-		mg := za.matGroups[matKey]
+		mg := groups[matKey]
 		if len(mg.vertices) == 0 || len(mg.indices) == 0 {
 			continue
 		}
@@ -1025,6 +1126,30 @@ func (za *ZoneAssembler) FinalizeZoneMesh(name string) {
 		bvIdx = za.b.AddBufferView(normData.Bytes(), 34962)
 		prim.Attributes["NORMAL"] = za.b.AddAccessor(bvIdx, 0, 5126, len(mg.vertices), "VEC3", false)
 
+		// The light of every vertex (byte / 255). Which come from the prim's own colors
+		// rather than the baked lighting: extras.eqoaOwnLight "all", or per vertex in
+		// _EQOWN (255 = own) when the group holds both.
+		light := make([]byte, 0, len(mg.vertices)*4)
+		flags := make([]byte, 0, len(mg.vertices)*4)
+		own := 0
+		for _, av := range mg.vertices {
+			light = append(light, av.light[:]...)
+			f := byte(0)
+			if av.own {
+				f = 255
+				own++
+			}
+			flags = append(flags, f, 0, 0, 0)
+		}
+		bvIdx = za.b.AddBufferView(light, 34962)
+		prim.Attributes[zoneLightAttribute] = za.b.AddAccessor(bvIdx, 0, 5121, len(mg.vertices), "VEC4", true)
+		if own == len(mg.vertices) {
+			prim.Extras = json.RawMessage(`{"eqoaOwnLight":"all"}`)
+		} else if own > 0 {
+			bvIdx = za.b.AddBufferView(flags, 34962)
+			prim.Attributes["_EQOWN"] = za.b.AddAccessor(bvIdx, 0, 5121, len(mg.vertices), "VEC4", true)
+		}
+
 		// INDICES
 		idxData := new(bytes.Buffer)
 		for _, idx := range mg.indices {
@@ -1041,8 +1166,9 @@ func (za *ZoneAssembler) FinalizeZoneMesh(name string) {
 	}
 	mIdx := za.b.AddMesh(gMesh)
 	nodeIdx := za.b.AddNode(Node{
-		Mesh: &mIdx,
-		Name: name,
+		Mesh:   &mIdx,
+		Name:   name,
+		Extras: extras,
 	})
 	za.b.AddSceneNode(nodeIdx)
 }

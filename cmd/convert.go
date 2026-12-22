@@ -39,6 +39,11 @@ var markHair bool
 // tag. Disable with --collision=false. See convert_zone.go.
 var collisionExport bool
 
+// zoneLightColor0 writes the zone light as COLOR_0 (see gltf.SetZoneLightAsColor0).
+var zoneLightColor0 bool
+
+const zoneLightColor0Usage = "write the zone's vertex light as COLOR_0, for a client that adds it to the time-of-day light, instead of the custom attribute _EQOALIGHT (ordinary viewers would draw open ground black)"
+
 // forceExport overrides the source-aware output-dir guard (see guardOutputDir).
 var forceExport bool
 
@@ -189,6 +194,7 @@ brew install ffmpeg libopenmpt`,
 		warnMissingTools()
 		gltf.SetBlendFromMaterial(blendFromMaterial)
 		gltf.SetGradientBlendBar(gradientBlendBar)
+		gltf.SetZoneLightAsColor0(zoneLightColor0)
 		gltf.SetMaskCutoff(maskCutoff)
 		gltf.SetCharMaskCutoff(charMaskCutoff)
 		if markHair {
@@ -920,6 +926,7 @@ func init() {
 	convertCmd.Flags().Float64Var(&gradientBlendBar, "gradient-blend-bar", 0.10, "TranslucentFraction above which a character/item MASK surface becomes BLEND (0.05 catches hair, which measures 0.052; ~0.10 leaves hair on MASK and keeps genuinely sheer cloth at 0.21+ on BLEND)")
 	convertCmd.Flags().Float64Var(&maskCutoff, "alpha-cutoff", 0.999, "glTF alphaCutoff for ZONE/environment MASK materials (0.5 is long-standing; 0.999 reproduces the console's AREF=128 alpha test, which draws noticeably less of some foliage)")
 	convertCmd.Flags().Float64Var(&charMaskCutoff, "char-alpha-cutoff", 0.5, "glTF alphaCutoff for CHARACTER/ITEM MASK materials (0.5; the console's 0.999 discards most of a face's alpha-masked detail overlay)")
+	convertCmd.Flags().BoolVar(&zoneLightColor0, "zone-light-color0", false, zoneLightColor0Usage)
 	convertCmd.Flags().BoolVar(&collisionExport, "collision", true, "export zone collision geometry (0x4200 CollBuffer) as a tagged 'collision' node (on by default; --collision=false to omit)")
 	convertCmd.Flags().BoolVar(&markSpawns, "mark-spawns", false, "place a built-in marker at unresolved spawn actors in assembled zones")
 	convertCmd.Flags().BoolVar(&markHair, "mark-hair", false, "set extras.eqoaHair on hair materials so a client can hide hair under a helm")

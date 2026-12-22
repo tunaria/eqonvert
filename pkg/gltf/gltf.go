@@ -122,6 +122,8 @@ type Primitive struct {
 	Attributes map[string]int `json:"attributes"`
 	Indices    *int           `json:"indices,omitempty"`
 	Material   *int           `json:"material,omitempty"`
+	// Extras carries eqoaOwnLight on zone primitives (see ZoneAssembler).
+	Extras json.RawMessage `json:"extras,omitempty"`
 }
 
 type Accessor struct {
