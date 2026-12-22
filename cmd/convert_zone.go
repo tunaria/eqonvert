@@ -536,6 +536,8 @@ type zoneManifestEntry struct {
 	SpriteCount int        `json:"sprite_count"`
 	MinPos      [3]float32 `json:"min_pos,omitempty"`
 	MaxPos      [3]float32 `json:"max_pos,omitempty"`
+	// CollisionSkipped counts the CollBuffers that did not decode, by reason.
+	CollisionSkipped map[string]int `json:"collision_skipped,omitempty"`
 }
 
 type zoneManifest struct {
@@ -846,7 +848,17 @@ func (c *zoneConverter) buildZone(zoneIdx int, zoneObj *eqoa.ESFObject) (*zoneMa
 
 	collPos, collTris := zb.collectCollision(zoneObj)
 
-	return c.writeZone(zoneIdx, za, zb.spriteCount, collPos, collTris)
+	entry, ok := c.writeZone(zoneIdx, za, zb.spriteCount, collPos, collTris)
+	if ok && len(zb.collSkipped) > 0 {
+		entry.CollisionSkipped = zb.collSkipped
+		reasons := make([]string, 0, len(zb.collSkipped))
+		for why, n := range zb.collSkipped {
+			reasons = append(reasons, fmt.Sprintf("%dx %s", n, why))
+		}
+		sort.Strings(reasons)
+		logf("  %s zone %d: collision blocks skipped, of %d: %s\n", c.sourceName, zoneIdx, zb.collBlocks, strings.Join(reasons, "; "))
+	}
+	return entry, ok
 }
 
 // parseSubBlocks reads the zone's ZonePreTranslations (0x3250) under its ZoneBase
@@ -1014,6 +1026,10 @@ type zoneBuildState struct {
 	spriteCollPos  [][3]float32
 	spriteCollTris []uint32
 
+	// CollBuffers seen, and those that failed to decode, by reason.
+	collBlocks  int
+	collSkipped map[string]int
+
 	// Cache of embedded particle-sprite textures (keyed by texture dictID) so a
 	// shared effect texture is embedded once, not once per emitter instance.
 	particleTex map[uint32]int
@@ -1038,6 +1054,7 @@ func newZoneBuildState(c *zoneConverter, za *gltf.ZoneAssembler, zoneIdx int, su
 		c: c, za: za, zoneIdx: zoneIdx,
 		subBlocks:      subBlocks,
 		allPTs:         allPTs,
+		collSkipped:    map[string]int{},
 		particleTex:    map[uint32]int{},
 		spriteByID:     map[uint32]*eqoa.ESFObject{},
 		spriteMatStart: map[uint32]int{},
@@ -1341,7 +1358,8 @@ func (zb *zoneBuildState) placeUnresolved(dictID uint32, pos, rot [3]float32, sc
 // accumSpriteCollision appends one placed sprite instance's world-space collision
 // (transformed by the actor placement) to the zone's sprite-collision buffers.
 func (zb *zoneBuildState) accumSpriteCollision(sprR io.ReadSeeker, sprObj *eqoa.ESFObject, sprOrder binary.ByteOrder, pos, rot [3]float32, scale float32) {
-	cp, ct := collectSpriteCollision(sprR, sprObj, sprOrder, pos, rot, scale)
+	cp, ct, blocks := collectSpriteCollision(sprR, sprObj, sprOrder, pos, rot, scale, zb.collSkipped)
+	zb.collBlocks += blocks
 	if len(cp) == 0 {
 		return
 	}
@@ -1418,8 +1436,8 @@ func (zb *zoneBuildState) dumpActorDebug() {
 }
 
 // collectCollision gathers this zone's collision geometry (0x4200 CollBuffer) for
-// the sidecar GLB: the zone-tree buffers (type-2 vertices anchored to the
-// ZonePreTranslations pool) plus the per-instance sprite collision accumulated
+// the sidecar GLB: the zone-tree buffers (type-2 and type-3 vertices anchored
+// to the ZonePreTranslations pool) plus the per-instance sprite collision accumulated
 // during actor placement. Returns nil when collision export is disabled.
 func (zb *zoneBuildState) collectCollision(zoneObj *eqoa.ESFObject) ([][3]float32, []uint32) {
 	if !collisionExport {
@@ -1432,7 +1450,8 @@ func (zb *zoneBuildState) collectCollision(zoneObj *eqoa.ESFObject) ([][3]float3
 	for i, pt := range zb.allPTs {
 		collBase[i] = [3]float32{pt.East, pt.HeightRef, pt.North}
 	}
-	pos, tris, nColl := collectZoneCollision(zb.c.r, zoneObj, zb.c.order, collBase)
+	pos, tris, nColl, blocks := collectZoneCollision(zb.c.r, zoneObj, zb.c.order, collBase, zb.collSkipped)
+	zb.collBlocks += blocks
 	// Append the per-instance animated-sprite collision (already world space).
 	if len(zb.spriteCollPos) > 0 {
 		offs := uint32(len(pos))
@@ -1509,7 +1528,8 @@ func (c *zoneConverter) writeZone(zoneIdx int, za *gltf.ZoneAssembler, spriteCou
 // collectZoneCollision walks a Zone (0x3000) subtree, decodes every 0x4200
 // CollBuffer under it, and merges them into a single world-space position array
 // plus a flat triangle-list index buffer. Returns the merged positions, indices,
-// and the number of CollBuffers successfully decoded.
+// the number of CollBuffers successfully decoded and the number seen. Blocks that
+// fail to decode are counted in skipped under their error.
 //
 // baseVerts is the zone's ZonePreTranslations (0x3250) array in (East, Height,
 // North) world space. Type-2 CollBuffer vertices are stored as a small i16 delta
@@ -1517,10 +1537,10 @@ func (c *zoneConverter) writeZone(zoneIdx int, za *gltf.ZoneAssembler, spriteCou
 // pool ParseZonePreTranslations fills and ParseCollBuffer reads — verified in
 // ParseCollBuffer__10VIESFParse). Passing it aligns type-2 collision onto the
 // rendered geometry; passing nil leaves those vertices anchored at the origin.
-func collectZoneCollision(r io.ReadSeeker, zoneObj *eqoa.ESFObject, order binary.ByteOrder, baseVerts [][3]float32) ([][3]float32, []uint32, int) {
+func collectZoneCollision(r io.ReadSeeker, zoneObj *eqoa.ESFObject, order binary.ByteOrder, baseVerts [][3]float32, skipped map[string]int) ([][3]float32, []uint32, int, int) {
 	var positions [][3]float32
 	var indices []uint32
-	n := 0
+	n, blocks := 0, 0
 
 	var walk func(o *eqoa.ESFObject)
 	walk = func(o *eqoa.ESFObject) {
@@ -1538,9 +1558,15 @@ func collectZoneCollision(r io.ReadSeeker, zoneObj *eqoa.ESFObject, order binary
 			return
 		}
 		if t == 0x4200 {
+			blocks++
 			body, err := o.ReadBody(r)
-			if err == nil {
+			if err != nil {
+				skipped[err.Error()]++
+			} else {
 				cb, err := eqoa.ParseCollBuffer(body, order, int(o.Header.ObjectVersion), baseVerts)
+				if err != nil {
+					skipped[err.Error()]++
+				}
 				if err == nil && len(cb.Positions) > 0 {
 					base := uint32(len(positions))
 					// CollBuffer positions are EQOA world space (x=East,
@@ -1566,7 +1592,7 @@ func collectZoneCollision(r io.ReadSeeker, zoneObj *eqoa.ESFObject, order binary
 		}
 	}
 	walk(zoneObj)
-	return positions, indices, n
+	return positions, indices, n, blocks
 }
 
 // actorWorldPoint transforms a sprite-local point into world space by an actor's
@@ -1651,17 +1677,25 @@ func placeParticleEmitter(za *gltf.ZoneAssembler, r io.ReadSeeker, obj *eqoa.ESF
 // AddAnimatedSpriteNode/AddSpriteAtWorldPos apply to the visual mesh. baseVerts
 // is nil: a sprite's own collision is absolute in its local frame (type-0/1), not
 // anchored to the zone's ZonePreTranslations pool. Indices are offset by base so
-// the returned buffers can be concatenated with other collision geometry.
-func collectSpriteCollision(r io.ReadSeeker, sprObj *eqoa.ESFObject, order binary.ByteOrder, pos, rot [3]float32, scale float32) ([][3]float32, []uint32) {
+// the returned buffers can be concatenated with other collision geometry. Also
+// returns the number of blocks seen; failures are counted in skipped.
+func collectSpriteCollision(r io.ReadSeeker, sprObj *eqoa.ESFObject, order binary.ByteOrder, pos, rot [3]float32, scale float32, skipped map[string]int) ([][3]float32, []uint32, int) {
 	m := gltf.EulerRotMatrix(rot)
 	var positions [][3]float32
 	var indices []uint32
+	blocks := 0
 	var walk func(o *eqoa.ESFObject)
 	walk = func(o *eqoa.ESFObject) {
 		if uint16(o.Header.ObjectType) == 0x4200 {
+			blocks++
 			body, err := o.ReadBody(r)
-			if err == nil {
+			if err != nil {
+				skipped[err.Error()]++
+			} else {
 				cb, err := eqoa.ParseCollBuffer(body, order, int(o.Header.ObjectVersion), nil)
+				if err != nil {
+					skipped[err.Error()]++
+				}
 				if err == nil && len(cb.Positions) > 0 {
 					base := uint32(len(positions))
 					for _, p := range cb.Positions {
@@ -1684,7 +1718,7 @@ func collectSpriteCollision(r io.ReadSeeker, sprObj *eqoa.ESFObject, order binar
 		}
 	}
 	walk(sprObj)
-	return positions, indices
+	return positions, indices, blocks
 }
 
 func init() {

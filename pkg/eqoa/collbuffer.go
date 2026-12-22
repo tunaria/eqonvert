@@ -16,7 +16,7 @@ import (
 // Stream layout (little-endian on disc), where `ver` is the ESF object header's
 // ObjectVersion field:
 //
-//	if ver >= 2 { type = i32 }  else { type = 0 }   // vertex encoding 0/1/2
+//	if ver >= 2 { type = i32 }  else { type = 0 }   // vertex encoding 0/1/2/3
 //	a         = i32                                  // Init arg (unused for geometry)
 //	numStrips = i32                                  // number of strip records
 //	c         = i32                                  // Init arg (unused for geometry)
@@ -32,19 +32,31 @@ import (
 //	        type 2: q = { i16, i16, i16 }, k = i16                // 8 bytes
 //	                pos = q*scale + baseVert[k]  (or, in the rare grouped
 //	                sub-variant, k is a VertexGroup id and baseVert is not added)
+//	        type 3: q = { i16, i16, i16 }, g = i8, b7 = i8        // 8 bytes
+//	                pos = q*scale + baseVert[g]; b7 is kept in Byte7
 //	    }
 //	}
+//
+// Type 3 is the Frontiers form of every terrain sprite's collision; the original
+// release stores the same blocks as type 2. The meaning of b7 is unknown.
 //
 // Coordinates are EQOA world space: x=East, y=Height, z=North.
 //
 // Topology (confirmed from CollideBufferV__9VICollide...): each strip record is a
 // triangle STRIP of vertCount verts -> (vertCount-2) triangles with alternating
-// winding (even i => v[i],v[i+1],v[i+2]; odd i => v[i+1],v[i],v[i+2]).
+// winding (even i => v[i],v[i+1],v[i+2]; odd i => v[i+1],v[i],v[i+2]), and the
+// client's solid side is n = (c-b)x(b-a), the opposite of glTF's counter-clockwise
+// front. Triangles are therefore written with their last two corners swapped, so
+// the glTF front face is the solid side. Degenerate triangles never collide in the
+// client (their plane fails to normalize) and are left out.
 type CollBuffer struct {
-	Type      int32   // 0, 1, or 2 — vertex encoding
+	Type      int32   // 0, 1, 2 or 3 — vertex encoding
 	Packing   int32   // quantization shift; Scale = 1/2^Packing
 	Scale     float32 // derived quantization scale
 	Positions [][3]float32
+	// Byte7 is the last byte of each type-3 vertex (nil for other types). Its
+	// meaning is unknown.
+	Byte7 []int8
 	// Triangles is a flat triangle-list index buffer (3 indices per triangle),
 	// already expanded from the per-strip triangle strips with corrected winding.
 	Triangles []uint32
@@ -73,7 +85,8 @@ type CollStrip struct {
 // the sole writer of that VIZone+0x74/+0x78 array. Pass the full unfiltered
 // 0x3250 list. Pass nil when unavailable; type-2 vertices then decode with a zero
 // base (correct only where every baseIdx is 0). Out-of-range indices fall back to
-// zero.
+// zero. For type 3 a missing list or an out-of-range index is an error instead, so
+// a block is never placed at the world origin.
 func ParseCollBuffer(body []byte, order binary.ByteOrder, version int, baseVerts [][3]float32) (*CollBuffer, error) {
 	p := 0
 	need := func(n int) bool { return p+n <= len(body) }
@@ -100,7 +113,7 @@ func ParseCollBuffer(body []byte, order binary.ByteOrder, version int, baseVerts
 	if version >= 2 {
 		cb.Packing = ri32()
 	}
-	if cb.Type < 0 || cb.Type > 2 {
+	if cb.Type < 0 || cb.Type > 3 {
 		return nil, fmt.Errorf("CollBuffer unknown vertex type %d", cb.Type)
 	}
 	if numStrips < 0 {
@@ -156,6 +169,26 @@ func ParseCollBuffer(body []byte, order binary.ByteOrder, version int, baseVerts
 				pos[0] = qx + base[0]
 				pos[1] = qy + base[1]
 				pos[2] = qz + base[2]
+			case 3:
+				if !need(8) {
+					return nil, fmt.Errorf("CollBuffer truncated in type-3 vertex")
+				}
+				qx := float32(ri16()) * cb.Scale
+				qy := float32(ri16()) * cb.Scale
+				qz := float32(ri16()) * cb.Scale
+				g, b7 := int(int8(body[p])), int8(body[p+1])
+				p += 2
+				if baseVerts == nil {
+					return nil, fmt.Errorf("CollBuffer type-3 vertex with no pre-translation list")
+				}
+				if g < 0 || g >= len(baseVerts) {
+					return nil, fmt.Errorf("CollBuffer type-3 group index out of range")
+				}
+				base := baseVerts[g]
+				pos[0] = qx + base[0]
+				pos[1] = qy + base[1]
+				pos[2] = qz + base[2]
+				cb.Byte7 = append(cb.Byte7, b7)
 			}
 			cb.Positions = append(cb.Positions, pos)
 		}
@@ -166,18 +199,30 @@ func ParseCollBuffer(body []byte, order binary.ByteOrder, version int, baseVerts
 			GroupID:   groupID,
 		})
 
-		// Expand this strip into a triangle list with alternating winding.
+		// Expand this strip into a triangle list, solid side front (see CollBuffer).
 		for i := 0; i+2 < int(vertCount); i++ {
 			a := uint32(vertStart + i)
 			b := uint32(vertStart + i + 1)
 			c := uint32(vertStart + i + 2)
-			if i%2 == 0 {
-				cb.Triangles = append(cb.Triangles, a, b, c)
-			} else {
-				cb.Triangles = append(cb.Triangles, b, a, c)
+			if i%2 != 0 {
+				a, b = b, a
 			}
+			if degenerateTriangle(cb.Positions[a], cb.Positions[b], cb.Positions[c]) {
+				continue
+			}
+			cb.Triangles = append(cb.Triangles, a, c, b)
 		}
 	}
 
 	return cb, nil
+}
+
+// degenerateTriangle reports whether a, b, c span no area.
+func degenerateTriangle(a, b, c [3]float32) bool {
+	var u, v [3]float64
+	for k := 0; k < 3; k++ {
+		u[k] = float64(b[k]) - float64(a[k])
+		v[k] = float64(c[k]) - float64(a[k])
+	}
+	return u[1]*v[2]-u[2]*v[1] == 0 && u[2]*v[0]-u[0]*v[2] == 0 && u[0]*v[1]-u[1]*v[0] == 0
 }

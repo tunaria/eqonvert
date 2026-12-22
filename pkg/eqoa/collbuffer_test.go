@@ -65,8 +65,9 @@ func TestParseCollBufferType0(t *testing.T) {
 	if len(cb.Triangles) != 6 {
 		t.Fatalf("triangles = %d indices, want 6", len(cb.Triangles))
 	}
-	// even i=0 -> (0,1,2); odd i=1 -> (v[2],v[1],v[3]) = (2,1,3).
-	wantTris := []uint32{0, 1, 2, 2, 1, 3}
+	// Client order even (0,1,2), odd (2,1,3), written with the last two corners
+	// swapped so the solid side is the glTF front.
+	wantTris := []uint32{0, 2, 1, 2, 3, 1}
 	for i, v := range wantTris {
 		if cb.Triangles[i] != v {
 			t.Errorf("tri idx[%d] = %d, want %d (full=%v)", i, cb.Triangles[i], v, cb.Triangles)
@@ -187,6 +188,60 @@ func TestParseCollBufferType2BaseAnchor(t *testing.T) {
 			eq(t, cb.Positions[i], deltas[i])
 		}
 	})
+}
+
+// type3Body is one type-3 strip: quantized deltas (packing 4), group byte, byte 7.
+func type3Body(deltas [][3]float32, group, b7 []int8) []byte {
+	buf := new(bytes.Buffer)
+	for _, v := range []int32{3, 0, 1, 0, 4, int32(len(deltas)), 0, 0} {
+		binary.Write(buf, binary.LittleEndian, v)
+	}
+	for i, d := range deltas {
+		for k := 0; k < 3; k++ {
+			binary.Write(buf, binary.LittleEndian, int16(d[k]*16))
+		}
+		binary.Write(buf, binary.LittleEndian, group[i])
+		binary.Write(buf, binary.LittleEndian, b7[i])
+	}
+	return buf.Bytes()
+}
+
+func TestParseCollBufferType3(t *testing.T) {
+	deltas := [][3]float32{{1, 2, 3}, {-4, 0.5, 8}, {0, -1, 0}}
+	base := [][3]float32{{100, 0, 0}, {0, 200, 0}, {0, 0, 300}}
+	cb, err := ParseCollBuffer(type3Body(deltas, []int8{2, 0, 1}, []int8{0, -1, 5}), binary.LittleEndian, 2, base)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := [][3]float32{{1, 2, 303}, {96, 0.5, 8}, {0, 199, 0}}
+	for i := range want {
+		if cb.Positions[i] != want[i] {
+			t.Errorf("pos[%d] = %v, want %v", i, cb.Positions[i], want[i])
+		}
+	}
+	if len(cb.Byte7) != 3 || cb.Byte7[1] != -1 || cb.Byte7[2] != 5 {
+		t.Errorf("byte7 = %v", cb.Byte7)
+	}
+	// A bad index or no list is an error: never placed at the world origin.
+	for _, g := range []int8{-1, 3} {
+		if _, err := ParseCollBuffer(type3Body(deltas, []int8{0, g, 0}, []int8{0, 0, 0}), binary.LittleEndian, 2, base); err == nil {
+			t.Errorf("group %d: want an error", g)
+		}
+	}
+	if _, err := ParseCollBuffer(type3Body(deltas, []int8{0, 0, 0}, []int8{0, 0, 0}), binary.LittleEndian, 2, nil); err == nil {
+		t.Error("no list: want an error")
+	}
+}
+
+func TestParseCollBufferDropsDegenerates(t *testing.T) {
+	strip := [][3]float32{{0, 0, 0}, {1, 0, 0}, {1, 0, 0}, {0, 0, 1}}
+	cb, err := ParseCollBuffer(buildCollBody(0, 0, [][][3]float32{strip}, 1), binary.LittleEndian, 2, nil)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(cb.Triangles) != 0 {
+		t.Errorf("triangles = %v, want none", cb.Triangles)
+	}
 }
 
 func TestParseCollBufferVersion0NoTypeField(t *testing.T) {
