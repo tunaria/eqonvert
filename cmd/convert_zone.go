@@ -846,6 +846,17 @@ func (c *zoneConverter) buildZone(zoneIdx int, zoneObj *eqoa.ESFObject) (*zoneMa
 	// Merge all accumulated per-material geometry into a single mesh.
 	za.FinalizeZoneMesh(fmt.Sprintf("zone-%d", zoneIdx))
 
+	// Rooms and their portals as one empty node's extras, for a room visibility
+	// pass: [{ id, flag, min, max, portals: [{ to, verts }] }]; "to" indexes the list.
+	if roomsObj := findDescendant(zoneObj, 0x3230); roomsObj != nil {
+		if rooms := eqoa.ParseZoneRooms(c.r, roomsObj, c.order); len(rooms) > 0 {
+			if ex, err := json.Marshal(map[string]any{"eqoaRooms": rooms}); err == nil {
+				b := za.Builder()
+				b.AddSceneNode(b.AddNode(gltf.Node{Name: fmt.Sprintf("rooms-%d", zoneIdx), Extras: ex}))
+			}
+		}
+	}
+
 	collPos, collTris := zb.collectCollision(zoneObj)
 
 	entry, ok := c.writeZone(zoneIdx, za, zb.spriteCount, collPos, collTris)
@@ -859,6 +870,19 @@ func (c *zoneConverter) buildZone(zoneIdx int, zoneObj *eqoa.ESFObject) (*zoneMa
 		logf("  %s zone %d: collision blocks skipped, of %d: %s\n", c.sourceName, zoneIdx, zb.collBlocks, strings.Join(reasons, "; "))
 	}
 	return entry, ok
+}
+
+// findDescendant returns the first object of objType under o, depth first, or nil.
+func findDescendant(o *eqoa.ESFObject, objType uint16) *eqoa.ESFObject {
+	for _, c := range o.Children {
+		if uint16(c.Header.ObjectType) == objType {
+			return c
+		}
+		if d := findDescendant(c, objType); d != nil {
+			return d
+		}
+	}
+	return nil
 }
 
 // parseSubBlocks reads the zone's ZonePreTranslations (0x3250) under its ZoneBase
