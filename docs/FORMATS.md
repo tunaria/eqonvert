@@ -239,7 +239,13 @@ Decoded from the bytes of both discs and checked on every CSprite (855
 Frontiers, 419 vanilla: CHAR, CHARSEL, DEBUG and the Frontiers zone files).
 Parsers are in `pkg/eqoa/csprite.go` (`ReadCSpriteRecords`). A field gets a
 name only when the data proves it; the rest are `UnknownN`, N being the byte
-offset. Of these, only the 0x2710 SizeFactor changes the export.
+offset. Of these, only the 0x2710 SizeFactor and the 0x2930 slot table change the
+export.
+
+**0x2930** (`ParseCSpriteTextureSlots`): `u32` count, count × (`u32` slot, `u32`
+material, `u32` layer): the one layer whose texture a runtime slot swaps. Slots 0–4
+are armor, 7 the face. Exported as `extras.eqoaSlots` (and `eqoaArmorSlot` /
+`eqoaFaceSlot` when the layer is 0).
 
 **Child list by version.** Fixed per version on both discs:
 
@@ -446,6 +452,24 @@ AABB tree of `ZoneRoom`s linking to sprites, `ZonePreTranslations` (LOD
 centers / terrain sub-block offsets), `CollBuffer` collision meshes, and
 `ZoneActors` placement records. `reader convert-zone` groups geometry per
 Zone object and re-centers it; `reader scene` dumps actor placements to JSON.
+
+- **Collision (0x4200)** vertices come in four encodings. Type 3 (`3 × i16`, `i8`
+  pre-translation index, `i8` unknown) is every Frontiers terrain sprite. Triangles
+  are written with the client's solid side as the glTF front, without degenerates.
+  Blocks that fail to decode are logged and counted in `collision_skipped`.
+- **Rooms (0x3230 > 0x3240)**: id, unknown, flag, box min and max, then portals
+  (vertex count, destination room index, vertices). Written as `extras.eqoaRooms` on
+  the empty node `rooms-N`. Props of a flag-0 room are in the node `zone-N-room-R`
+  (`extras.eqoaRoom`).
+- **Baked light (0x32B0 > 0x3290 per room > 0x6030 > 0x6010 per actor > 0x1220)**: a
+  0x1220 is `u32` prim DictID, `u32` count, count × RGBA. A zone vertex's light is
+  C + actor.rgb, with alpha C.a × actor.a / 255 (its share of the sun), C being the
+  baked color or else the prim's own, and actor the 0x6000 color. It is written as the
+  normalized byte attribute `_EQOALIGHT`. `--zone-light-color0` writes `COLOR_0`
+  instead, for a client that adds it to its time-of-day light; ordinary viewers
+  multiply by `COLOR_0` and would draw open ground black. `extras.eqoaOwnLight` and
+  `_EQOWN` tell the prim's own colors from baked ones.
+- **Material emissive** (version 3) is `extras.eqoaEmissive`.
 
 ## Practical notes for implementers
 
