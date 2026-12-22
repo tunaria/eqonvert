@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+
+	"github.com/average-bit/eqonvert/pkg/eqoa"
 )
 
 // AppearanceSpec carries a resolved CHARCUST appearance to bake onto a character
@@ -125,16 +127,47 @@ type matExtras struct {
 	// Hair is set under --mark-hair on every material whose layer-0 texture is a hair
 	// sheet or the blank hair placeholder; a client hides these under a worn helm.
 	Hair bool `json:"eqoaHair,omitempty"`
+
+	// Slots is every 0x2930 entry naming this material: the layer of it that a runtime
+	// texture slot swaps (armor 0..4, face 7). ArmorSlot and FaceSlot repeat the entries
+	// that swap layer 0, the base texture.
+	Slots     []materialSlot `json:"eqoaSlots,omitempty"`
+	ArmorSlot *uint32        `json:"eqoaArmorSlot,omitempty"`
+	FaceSlot  bool           `json:"eqoaFaceSlot,omitempty"`
 }
 
-// extraLayer records a layer beyond the first -- the ones glTF has nowhere to put. Their
-// textures are already embedded in the GLB (they are referenced by the surface table), so this
-// costs only the descriptor and makes otherwise-unreachable artwork addressable.
+type materialSlot struct {
+	Slot  uint32 `json:"slot"`
+	Layer uint32 `json:"layer"`
+}
+
+// markSlots records the texture slots of the material at palette index i.
+func (ex *matExtras) markSlots(table []eqoa.CSpriteTextureSlot, i int) {
+	for _, e := range table {
+		if e.Material != uint32(i) {
+			continue
+		}
+		ex.Slots = append(ex.Slots, materialSlot{e.Slot, e.Layer})
+		if e.Layer != 0 {
+			continue
+		}
+		if e.Slot <= 4 && ex.ArmorSlot == nil {
+			slot := e.Slot
+			ex.ArmorSlot = &slot
+		}
+		ex.FaceSlot = ex.FaceSlot || e.Slot == 7
+	}
+}
+
+// extraLayer records a layer beyond the first -- the ones glTF has nowhere to put. The client
+// draws each over layer 0 where its texels are fully opaque. Texture is the glTF index of its
+// embedded image, or absent when the surface was not found.
 type extraLayer struct {
 	TexID     string     `json:"texId"`
 	BlendMode int        `json:"blendMode"`
 	WrapMode  int        `json:"wrapMode"`
 	Color     [4]float32 `json:"color"`
+	Texture   *int       `json:"texture,omitempty"`
 }
 
 func mustJSON(v interface{}) json.RawMessage {

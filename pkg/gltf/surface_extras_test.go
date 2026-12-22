@@ -1,6 +1,10 @@
 package gltf
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"image/color"
 	"strings"
 	"testing"
 
@@ -112,5 +116,67 @@ func TestSurfaceExtrasEmissive(t *testing.T) {
 	}
 	if ex := surfaceExtras(&eqoa.Material{Emissive: [4]uint8{0, 0, 0, 255}}); ex != nil {
 		t.Errorf("black emissive: %s, want none", ex)
+	}
+}
+
+func TestMaterialSlotExtras(t *testing.T) {
+	table := []eqoa.CSpriteTextureSlot{{Slot: 0, Material: 5, Layer: 1}, {Slot: 7, Material: 2, Layer: 0}, {Slot: 0, Material: 3, Layer: 0}}
+	for i, want := range map[int]string{
+		1: ``,
+		2: `,"eqoaSlots":[{"slot":7,"layer":0}],"eqoaFaceSlot":true`,
+		3: `,"eqoaSlots":[{"slot":0,"layer":0}],"eqoaArmorSlot":0`,
+		5: `,"eqoaSlots":[{"slot":0,"layer":1}]`,
+	} {
+		var ex matExtras
+		plain := string(mustJSON(ex))
+		ex.markSlots(table, i)
+		if got := string(mustJSON(ex)); got != plain[:len(plain)-1]+want+"}" {
+			t.Errorf("material %d: %s", i, got)
+		}
+	}
+}
+
+// Every extra layer names its own embedded texture, and a 0x2930 entry marks the material.
+func TestExtraLayerTextureAndSlots(t *testing.T) {
+	var body []byte
+	u32 := func(v ...uint32) {
+		for _, x := range v {
+			body = binary.LittleEndian.AppendUint32(body, x)
+		}
+	}
+	reg := eqoa.NewSurfaceRegistry()
+	u32(2) // two layers, version 0: no flags or emissive
+	for _, id := range []uint32{0xd88fea71, 0x16c969f6} {
+		u32(0, id, 0, 0, 0xffffffff)
+		u32(make([]uint32, 12)...)
+		pal := make([]color.Color, 256)
+		for i := range pal {
+			pal[i] = color.RGBA{uint8(id), 1, 2, 255}
+		}
+		reg.Register(&eqoa.Surface{DictID: id, Width: 1, Height: 1, Palette: pal, Mips: [][]byte{{0}}})
+	}
+	mat := &eqoa.ESFObject{BodySize: int32(len(body))}
+	mat.Header.ObjectType = 0x1100
+	arr := &eqoa.ESFObject{Children: []*eqoa.ESFObject{mat}}
+	arr.Header.ObjectType = 0x1101
+	asset := propAsset(0, nil)
+	asset.MatPalObj = &eqoa.ESFObject{Children: []*eqoa.ESFObject{arr}}
+	asset.TextureSlots = []eqoa.CSpriteTextureSlot{{Slot: 7, Material: 0, Layer: 1}}
+	b := NewBuilder()
+	if _, err := ExportAssetToBuilder(b, bytes.NewReader(body), asset, binary.LittleEndian, reg, true); err != nil {
+		t.Fatal(err)
+	}
+	var ex matExtras
+	if err := json.Unmarshal(b.Doc.Materials[0].Extras, &ex); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.ExtraLayers) != 1 || ex.ExtraLayers[0].Texture == nil {
+		t.Fatalf("extra layers: %+v", ex.ExtraLayers)
+	}
+	if ti := *ex.ExtraLayers[0].Texture; ti == b.Doc.Materials[0].PBRMetallicRoughness.BaseColorTexture.Index || ti >= len(b.Doc.Textures) {
+		t.Errorf("extra layer texture = %d", ti)
+	}
+	if len(ex.Slots) != 1 || ex.Slots[0] != (materialSlot{7, 1}) || ex.FaceSlot {
+		t.Errorf("slots: %+v face %v", ex.Slots, ex.FaceSlot)
 	}
 }

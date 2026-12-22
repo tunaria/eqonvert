@@ -217,3 +217,17 @@ func TestReadCSpriteRecordsSkipsAnimationsV0(t *testing.T) {
 		t.Errorf("v0 0x2910 should be left undecoded: %+v, %v", rec, err)
 	}
 }
+
+func TestParseCSpriteTextureSlots(t *testing.T) {
+	var b []byte
+	for _, v := range []uint32{2, 0, 5, 1, 7, 2, 0} {
+		b = binary.LittleEndian.AppendUint32(b, v)
+	}
+	got, err := ParseCSpriteTextureSlots(b, binary.LittleEndian)
+	if err != nil || len(got) != 2 || got[0] != (CSpriteTextureSlot{0, 5, 1}) || got[1] != (CSpriteTextureSlot{7, 2, 0}) {
+		t.Errorf("slots = %+v, %v", got, err)
+	}
+	if _, err := ParseCSpriteTextureSlots(b[:20], binary.LittleEndian); err == nil {
+		t.Error("cut body: want an error")
+	}
+}

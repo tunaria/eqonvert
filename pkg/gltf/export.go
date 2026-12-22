@@ -557,14 +557,21 @@ func ExportAssetToBuilderWithAppearance(b *Builder, r io.ReadSeeker, asset *eqoa
 						// --mark-hair: flag hair materials so a client can hide them under a helm.
 						ex.Hair = hairMarkIDs[m.Layers[0].TexID]
 						for _, l := range m.Layers[1:] {
+							embedFromRegistry(l.TexID)
+							var texture *int
+							if ti, ok := textureFor(l.TexID, l.WrapMode); ok {
+								texture = ptrInt(ti)
+							}
 							ex.ExtraLayers = append(ex.ExtraLayers, extraLayer{
 								TexID:     fmt.Sprintf("0x%X", l.TexID),
 								BlendMode: int(l.BlendMode),
 								WrapMode:  int(l.WrapMode),
 								Color:     l.Color,
+								Texture:   texture,
 							})
 						}
 					}
+					ex.markSlots(asset.TextureSlots, i)
 
 					// OFF BY DEFAULT -- see SetBlendFromMaterial.
 					if emitBlendFromMaterial && len(m.Layers) > 0 && m.Layers[0].BlendMode != 0 {

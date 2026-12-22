@@ -335,6 +335,27 @@ func ParseMeshSwitchEntries(body []byte, order binary.ByteOrder) ([]MeshSwitchEn
 	return out, nil
 }
 
+// CSpriteTextureSlot is one entry of the 0x2930 texture slot table: the runtime
+// texture slot, and the material (palette index) and layer whose texture it swaps.
+// Slots 0..4 are armor (chest, bracers, gloves, legs, boots), 7 is the face.
+type CSpriteTextureSlot struct {
+	Slot, Material, Layer uint32
+}
+
+// ParseCSpriteTextureSlots decodes a 0x2930 body: u32 count, count x 12 bytes.
+func ParseCSpriteTextureSlots(body []byte, order binary.ByteOrder) ([]CSpriteTextureSlot, error) {
+	count, err := recordCount("CSpriteTextureSlots", body, 12, order)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CSpriteTextureSlot, count)
+	for i := range out {
+		o := 4 + i*12
+		out[i] = CSpriteTextureSlot{order.Uint32(body[o:]), order.Uint32(body[o+4:]), order.Uint32(body[o+8:])}
+	}
+	return out, nil
+}
+
 // recordCount reads the u32 count that starts a counted record list and checks
 // that count records of size bytes fit in body.
 func recordCount(what string, body []byte, size int, order binary.ByteOrder) (int, error) {

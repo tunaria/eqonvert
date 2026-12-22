@@ -40,6 +40,9 @@ type Asset struct {
 	// when the sprite has none or it is not a positive finite number. The glTF
 	// export applies it as the scale of the sprite's root node.
 	SizeFactor float32
+	// TextureSlots is the CSprite's 0x2930 texture slot table, or nil. The glTF
+	// export marks the materials it names.
+	TextureSlots []CSpriteTextureSlot
 }
 
 func IsSprite(objType uint16) bool {
@@ -101,6 +104,18 @@ func LoadAsset(r io.ReadSeeker, obj *ESFObject, order binary.ByteOrder) (*Asset,
 						asset.SizeFactor = h.SizeFactor
 					}
 				}
+			}
+			break
+		}
+	}
+
+	if asset.ObjectType == 0x2700 {
+		for _, child := range obj.Children {
+			if uint16(child.Header.ObjectType) != 0x2930 {
+				continue
+			}
+			if body, err := child.ReadBody(r); err == nil {
+				asset.TextureSlots, _ = ParseCSpriteTextureSlots(body, order)
 			}
 			break
 		}
